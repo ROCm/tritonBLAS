@@ -175,7 +175,9 @@ class TileSchedule:
         runs in wave ``j // cus_per_xcd``. Dispatch position alone is only a proxy for time when
         tiles greatly outnumber CUs; a grid that fits in one wave has no temporal spread at all.
         """
-        cus_per_xcd = max(1, num_cus // self.num_xcds)
+        if num_cus < self.num_xcds:
+            raise ValueError("num_cus must be at least num_xcds for the per-XCD wave model")
+        cus_per_xcd = num_cus // self.num_xcds
         return (position // self.num_xcds) // cus_per_xcd + 1
 
     def first_ready_fraction(self, num_cus):
