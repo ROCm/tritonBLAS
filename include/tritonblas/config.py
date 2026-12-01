@@ -225,7 +225,7 @@ class EpilogueConfig(_TileMapMixin):
                         (and then readable as an ``int32`` device tensor). Offsets are element
                         offsets rather than dense ids, so strided or per-rank-based layouts are
                         expressed in the table itself. ``tritonblas.schedule(...)``'s
-                        ``signal_of_tile`` is a valid table.
+                        ``ready_wave_of_tile(num_cus)`` result is a valid table.
 
     Example:
         >>> counters = torch.zeros(num_tiles_m, device="cuda", dtype=torch.int32)
