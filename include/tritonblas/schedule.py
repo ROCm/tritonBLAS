@@ -251,6 +251,9 @@ def schedule_for_selector(M, N, selector):
     For example, if the selector chooses 128x256 output tiles for ``M=1024, N=1024``, the result has
     ``grid_m == 8`` and ``grid_n == 4``. Every coordinate in ``tile_order`` is in that 8x4 grid.
     """
+    if getattr(selector, "streamk", False):
+        return None
+
     block_m, block_n = selector.block_m, selector.block_n
     tiles_m = (M + block_m - 1) // block_m
     tiles_n = (N + block_n - 1) // block_n
