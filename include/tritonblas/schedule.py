@@ -175,7 +175,9 @@ class TileSchedule:
         runs in wave ``j // cus_per_xcd``. Dispatch position alone is only a proxy for time when
         tiles greatly outnumber CUs; a grid that fits in one wave has no temporal spread at all.
         """
-        cus_per_xcd = max(1, num_cus // self.num_xcds)
+        if num_cus < self.num_xcds:
+            raise ValueError("num_cus must be at least num_xcds for the per-XCD wave model")
+        cus_per_xcd = num_cus // self.num_xcds
         return (position // self.num_xcds) // cus_per_xcd + 1
 
     def first_ready_fraction(self, num_cus):
@@ -249,6 +251,9 @@ def schedule_for_selector(M, N, selector):
     For example, if the selector chooses 128x256 output tiles for ``M=1024, N=1024``, the result has
     ``grid_m == 8`` and ``grid_n == 4``. Every coordinate in ``tile_order`` is in that 8x4 grid.
     """
+    if getattr(selector, "streamk", False):
+        return None
+
     block_m, block_n = selector.block_m, selector.block_n
     tiles_m = (M + block_m - 1) // block_m
     tiles_n = (N + block_n - 1) // block_n
