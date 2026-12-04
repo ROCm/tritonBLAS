@@ -3,8 +3,11 @@
 import pytest
 import torch  # type: ignore
 import triton  # type: ignore
+import triton.language as tl  # type: ignore
 import tritonblas  # type: ignore
 from tritonblas import EpilogueConfig, PrologueConfig  # type: ignore
+from tritonblas.config import MAP_TYPE_ENCODING  # type: ignore
+from tritonblas.kernels.stages import Tile, make_signal_view  # type: ignore
 from tritonblas.matmul import _make_matmul_selector, persistent_matmul_lt  # type: ignore
 
 # Non-square tile grid so row/col/block mappings are distinguishable.
@@ -197,3 +200,150 @@ class TestInvalidConfigs:
             EpilogueConfig(torch.zeros(2, 2, device="cuda", dtype=torch.int32))
         with pytest.raises(ValueError, match="CUDA device"):
             PrologueConfig(_i32(4), torch.zeros(4, dtype=torch.int32, device="cpu"))
+
+
+# ---------------------------------------------------------------------------
+# map_type="table": an arbitrary tile -> counter-offset mapping
+# ---------------------------------------------------------------------------
+
+
+def _count_by_slot(table, size):
+    expected = [0] * size
+    for slot in table:
+        expected[slot] += 1
+    return expected
+
+
+@pytest.mark.parametrize(
+    "make_table",
+    [
+        lambda n: [(t * 7) % 5 for t in range(n)],  # scattered, many tiles share a counter
+        lambda n: [2 * (t % 3) + 1 for t in range(n)],  # strided layout: only odd offsets are touched
+        lambda n: [n - 1 - t for t in range(n)],  # reversed permutation
+    ],
+    ids=["scattered", "strided", "reversed"],
+)
+def test_epilogue_table_counter_values(problem, make_table):
+    a, b, ref, selector, tm, tn = problem
+    table = make_table(tm * tn)
+    size = max(table) + 1
+    cfg = EpilogueConfig(_i32(size), "table", tile_to_slot=table)
+    assert cfg.required_size(M, N, selector.block_m, selector.block_n) == size
+    c = torch.empty(M, N, device="cuda", dtype=DTYPE)
+
+    persistent_matmul_lt(a, b, c, selector, epilogue_config=cfg)
+    torch.cuda.synchronize()
+
+    assert cfg.counter_buffer.tolist() == _count_by_slot(table, size)
+    torch.testing.assert_close(c, ref, atol=1e-1, rtol=1e-2)
+
+
+@triton.jit
+def _signal_probe_kernel(
+    counter_ptr,
+    map_ptr,
+    pid_m,
+    pid_n,
+    M,
+    N,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NUM_SIGNALS: tl.constexpr,
+    MAP_TYPE: tl.constexpr,
+):
+    """Signal the single tile (pid_m, pid_n) through the SignalView the GEMM epilogue uses."""
+    tile = Tile(pid_m, pid_n, BLOCK_M, BLOCK_N)
+    signal_view = make_signal_view(counter_ptr)
+    signal_view.apply(tile, M, N, 0, NUM_SIGNALS, MAP_TYPE, 1, 1, map_ptr)
+
+
+def test_signal_view_table_is_indexed_by_row_major_tile_id():
+    """
+    Pins which tile increments which counter, which the counter totals above cannot.
+
+    One tile is signalled per launch, in a ragged non-square grid whose table entries are all
+    distinct, so indexing the table by anything other than the row-major tile id (column-major
+    id, dispatch id, ...) hits a different counter for some tile.
+    """
+    block_m, block_n = 32, 64
+    tiles_m, tiles_n = 3, 5
+    m, n = tiles_m * block_m - 7, tiles_n * block_n - 11
+    num_tiles = tiles_m * tiles_n
+    table = [(7 * t + 3) % num_tiles for t in range(num_tiles)]
+    assert sorted(table) == list(range(num_tiles))
+    map_buffer = torch.tensor(table, device="cuda", dtype=torch.int32)
+    counters = _i32(num_tiles)
+
+    for pid_m in range(tiles_m):
+        for pid_n in range(tiles_n):
+            counters.zero_()
+            _signal_probe_kernel[(1,)](
+                counters,
+                map_buffer,
+                pid_m,
+                pid_n,
+                m,
+                n,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                NUM_SIGNALS=num_tiles,
+                MAP_TYPE=MAP_TYPE_ENCODING["table"],
+                num_warps=1,
+            )
+            torch.cuda.synchronize()
+
+            expected = [0] * num_tiles
+            expected[table[pid_m * tiles_n + pid_n]] = 1
+            assert counters.tolist() == expected, (pid_m, pid_n)
+
+
+def test_epilogue_table_matches_launch_wave(problem):
+    """The table built from the published schedule opens the same gates as the in-kernel launch-wave map."""
+    a, b, _, selector, tm, tn = problem
+    schedule = tritonblas.schedule_for_selector(M, N, selector)
+    num_cus = 2 * schedule.num_xcds  # a multiple of the XCD count, so waves are plain dispatch chunks
+    table = [wave - 1 for wave in schedule.ready_wave_of_tile(num_cus)]
+    size = max(table) + 1
+
+    by_table = EpilogueConfig(_i32(size), "table", tile_to_slot=table)
+    by_wave = EpilogueConfig(_i32(size), "launch_wave", block_group_m=num_cus)
+    assert by_wave.required_size(M, N, selector.block_m, selector.block_n) == size
+    c = torch.empty(M, N, device="cuda", dtype=DTYPE)
+
+    persistent_matmul_lt(a, b, c, selector, epilogue_config=by_table)
+    persistent_matmul_lt(a, b, c, selector, epilogue_config=by_wave)
+    torch.cuda.synchronize()
+
+    assert by_table.counter_buffer.tolist() == by_wave.counter_buffer.tolist()
+    assert by_table.counter_buffer.tolist() == _count_by_slot(table, size)
+
+
+def test_epilogue_table_validation():
+    counters = _i32(8)
+    with pytest.raises(ValueError, match="requires tile_to_slot"):
+        EpilogueConfig(counters, "table")
+    with pytest.raises(ValueError, match="only used with map_type 'table'"):
+        EpilogueConfig(counters, "row", tile_to_slot=[0, 1])
+    with pytest.raises(ValueError, match="non-negative"):
+        EpilogueConfig(counters, "table", tile_to_slot=[0, -1])
+    with pytest.raises(ValueError, match="1D"):
+        EpilogueConfig(counters, "table", tile_to_slot=[[0, 1], [2, 3]])
+    with pytest.raises(TypeError, match="integers"):
+        EpilogueConfig(counters, "table", tile_to_slot=[0.0, 1.0])
+    with pytest.raises(ValueError, match="not supported for PrologueConfig"):
+        PrologueConfig(_i32(4), _i32(4), map_type="table")
+
+
+def test_epilogue_table_sizes_checked_at_launch(problem):
+    a, b, _, selector, tm, tn = problem
+    c = torch.empty(M, N, device="cuda", dtype=DTYPE)
+
+    # The counter buffer must hold the largest offset.
+    small = EpilogueConfig(_i32(3), "table", tile_to_slot=list(range(tm * tn)))
+    with pytest.raises(ValueError, match="counter_buffer too small"):
+        persistent_matmul_lt(a, b, c, selector, epilogue_config=small)
+
+    # And the table must cover every output tile.
+    short = EpilogueConfig(_i32(tm * tn), "table", tile_to_slot=list(range(tm * tn - 1)))
+    with pytest.raises(ValueError, match="output tiles"):
+        persistent_matmul_lt(a, b, c, selector, epilogue_config=short)
