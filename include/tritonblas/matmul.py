@@ -5,7 +5,7 @@ from typing import Any, Optional, Tuple
 
 import torch
 from torch.library import triton_op, wrap_triton
-from torch._subclasses.fake_tensor import is_fake
+from torch._subclasses.fake_tensor import is_fake, unset_fake_temporarily
 import triton
 
 from .kernels import persistent_matmul, ws_persistent_matmul, streamk_matmul, ws_streamk_matmul
@@ -17,13 +17,31 @@ from .config import MatmulConfig, EpilogueConfig, PrologueConfig, matmul_preambl
 
 _tensor_cache = {}
 
-current_device_index = torch.cuda.current_device()
-current_device = torch.cuda.get_device_properties(current_device_index)
-MAX_SMS = current_device.multi_processor_count
 MAX_BLOCK_SIZE = 65536
 
-_global_locks = torch.empty(MAX_SMS, device="cuda", dtype=torch.uint8)
-_global_P = torch.empty(MAX_SMS, MAX_BLOCK_SIZE, device="cuda", dtype=torch.float32)
+_streamk_buffer_cache = {}
+
+
+def _streamk_buffers(device):
+    """Shared stream-K locks and partial tiles for ``device``: one program per CU, tiles up to MAX_BLOCK_SIZE.
+
+    Allocated on first use rather than at import. Allocating at import initialized HIP and put the buffers on
+    whatever device was current then, before the importing process had selected its GPU, and a later call with
+    tensors on another device used buffers on a different GPU. The locks start zeroed (as the fresh memory
+    allocated at import did in practice). The buffers are real tensors even while torch.compile traces with
+    fake tensors, so they are never cached as fake ones.
+    """
+    buffers = _streamk_buffer_cache.get(device)
+    if buffers is None:
+        with unset_fake_temporarily():
+            num_cus = torch.cuda.get_device_properties(device).multi_processor_count
+            buffers = (
+                torch.zeros(num_cus, device=device, dtype=torch.uint8),
+                torch.empty(num_cus, MAX_BLOCK_SIZE, device=device, dtype=torch.float32),
+            )
+        _streamk_buffer_cache[device] = buffers
+    return buffers
+
 
 def _maybe_wrap(fn, probe_tensor):
     # Use wrap_triton only under torch.compile tracing; otherwise direct call
@@ -279,9 +297,10 @@ def streamk_matmul_lt(
             locks = torch.empty(grids, device=config.device, dtype=torch.uint8)
             P = torch.empty(grids, block_size, device=config.device, dtype=torch.float32)
     else:
-        if grids <= MAX_SMS and block_size <= MAX_BLOCK_SIZE:
-            locks = _global_locks[:grids]
-            P = _global_P[:grids, :block_size]
+        shared_locks, shared_P = _streamk_buffers(a.device)
+        if grids <= shared_locks.shape[0] and block_size <= MAX_BLOCK_SIZE:
+            locks = shared_locks[:grids]
+            P = shared_P[:grids, :block_size]
         else:
             locks = torch.empty(grids, device=a.device, dtype=torch.uint8)
             P = torch.empty(grids, block_size, device=a.device, dtype=torch.float32)
