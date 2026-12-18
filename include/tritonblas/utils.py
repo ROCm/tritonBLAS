@@ -695,7 +695,7 @@ def _dynamic_mxfp4_quant_kernel(
     qx = x * quant_scale
     
     # Store e8m0 scale (add bias of 127)
-    bs_e8m0 = scale_e8m0_unbiased.to(tl.uint8) + 127
+    bs_e8m0 = (scale_e8m0_unbiased + 127).to(tl.uint8)
 
     # Convert quantized FP32 to FP4 e2m1
     qx = qx.to(tl.uint32, bitcast=True)
